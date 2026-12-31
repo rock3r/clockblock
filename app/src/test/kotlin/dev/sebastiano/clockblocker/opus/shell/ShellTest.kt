@@ -1,7 +1,6 @@
 package dev.sebastiano.clockblocker.opus.shell
 
 import androidx.activity.ComponentActivity
-import dev.sebastiano.clockblocker.opus.TestApplication
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -9,16 +8,15 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsSelected
-import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import dev.sebastiano.clockblocker.opus.TestApplication
 import dev.sebastiano.clockblocker.opus.core.model.AppSettings
 import dev.sebastiano.clockblocker.opus.navigation.DeepLinkParser
 import dev.sebastiano.clockblocker.opus.navigation.DeepLinkTarget
 import io.kotest.matchers.shouldBe
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -26,7 +24,13 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
-/** Shell behaviour on a compact phone window: gating, navigation suite, deep links and back. */
+/** Shared deterministic settings for shell unit and screenshot tests. */
+internal val TestSettings = AppSettings(dynamicColor = false, reduceMotion = true)
+
+/**
+ * Compact-phone shell journeys for [ClockblockAppRoot] (`SHELL-01..18`), consolidated into minimal Compose roots.
+ * Pure navigator and layout rules live in `AppNavigatorTest` and `ShellLayoutTest`.
+ */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [37], application = TestApplication::class, qualifiers = "w411dp-h891dp")
@@ -34,279 +38,206 @@ class ShellTest {
     @get:Rule
     val compose = createAndroidComposeRule<ComponentActivity>()
 
-    private val deepLinks = Channel<DeepLinkTarget>(Channel.BUFFERED)
-    private val deepLinkFlow = deepLinks.receiveAsFlow()
-    private var uiState by mutableStateOf<ShellUiState>(ShellUiState.Loading)
-
-    private fun launch(hasProfile: Boolean, hasTrips: Boolean) {
-        uiState = ShellUiState.Ready(hasProfile, hasTrips, TestSettings)
-        compose.setContent {
-            ClockblockAppRoot(uiState = uiState, deepLinks = deepLinkFlow, destinations = FakeDestinations)
-        }
-    }
-
     private fun tag(tag: String) = compose.onNodeWithTag(tag)
-
-    private fun deepLink(uri: String) {
-        deepLinks.trySend(requireNotNull(DeepLinkParser.parse(uri)))
-        compose.waitForIdle()
-    }
-
     private fun pressBack() {
         compose.runOnUiThread { compose.activity.onBackPressedDispatcher.onBackPressed() }
-        compose.waitForIdle()
     }
 
-    @Test
-    fun `nothing is drawn while loading`() {
-        compose.setContent { ClockblockAppRoot(uiState = ShellUiState.Loading, destinations = FakeDestinations) }
+    private fun ready(hasProfile: Boolean, hasTrips: Boolean) =
+        ShellUiState.Ready(hasProfile = hasProfile, hasTrips = hasTrips, settings = TestSettings)
 
+    @Test
+    fun `SHELL-01 nothing is drawn while loading`() {
+        compose.setContent {
+            ClockblockAppRoot(uiState = ShellUiState.Loading, destinations = FakeDestinations)
+        }
         tag("screen_onboarding").assertDoesNotExist()
         tag(ShellTestTags.NavNow).assertDoesNotExist()
     }
 
     @Test
-    fun `first run shows onboarding without the navigation suite`() {
-        launch(hasProfile = false, hasTrips = false)
+    fun `SHELL-02 and SHELL-03 first run hides suite and finishes to Trips`() {
+        compose.setContent {
+            ClockblockAppRoot(uiState = ready(hasProfile = false, hasTrips = false), destinations = FakeDestinations)
+        }
 
+        // SHELL-02
         tag("screen_onboarding").assertIsDisplayed()
         tag(ShellTestTags.NavNow).assertIsNotDisplayed()
         tag(ShellTestTags.NavTrips).assertIsNotDisplayed()
         tag(ShellTestTags.NavSettings).assertIsNotDisplayed()
-    }
 
-    @Test
-    fun `finishing onboarding without trips lands on Trips with the suite visible`() {
-        launch(hasProfile = false, hasTrips = false)
-
+        // SHELL-03
         tag("onboarding_finish").performClick()
-        compose.waitForIdle()
-
-        tag(ShellTestTags.TakeoffSweep).assertDoesNotExist()
         tag("screen_trips").assertIsDisplayed()
+        tag(ShellTestTags.TakeoffSweep).assertDoesNotExist()
         tag(ShellTestTags.NavTrips).assertIsDisplayed().assertIsSelected()
         tag(ShellTestTags.NavNow).assertIsDisplayed().assertIsNotSelected()
     }
 
     @Test
-    fun `a finish that took off hands over under the sweep, which reveals the app and goes`() {
-        launch(hasProfile = false, hasTrips = false)
+    fun `SHELL-04 takeoff finish hands over under sweep, blocks Back, and reveals Trips`() {
         compose.mainClock.autoAdvance = false
+        compose.setContent {
+            ClockblockAppRoot(uiState = ready(hasProfile = false, hasTrips = false), destinations = FakeDestinations)
+        }
 
         tag("onboarding_takeoff").performClick()
-        compose.mainClock.advanceTimeBy(50)
-
-        // The app is already there underneath (the suite in place), under the sweep's cover.
+        compose.mainClock.advanceTimeBy(50L)
         tag(ShellTestTags.TakeoffSweep).assertExists()
         tag("screen_trips").assertExists()
         tag(ShellTestTags.NavTrips).assertExists()
-        // Back waits for the reveal: the plane always uncovers the screen the hand-over picked.
-        compose.runOnUiThread { compose.activity.onBackPressedDispatcher.onBackPressed() }
+
+        pressBack()
         compose.mainClock.advanceTimeByFrame()
         compose.activity.isFinishing shouldBe false
         tag(ShellTestTags.TakeoffSweep).assertExists()
-        compose.mainClock.advanceTimeBy(3_000)
+
+        compose.mainClock.advanceTimeBy(3_000L)
         tag(ShellTestTags.TakeoffSweep).assertDoesNotExist()
         tag("screen_trips").assertIsDisplayed()
     }
 
     @Test
-    fun `finishing onboarding with trips lands on Now`() {
-        launch(hasProfile = false, hasTrips = true)
-
+    fun `SHELL-05 finishing onboarding with trips lands on Now`() {
+        compose.setContent {
+            ClockblockAppRoot(uiState = ready(hasProfile = false, hasTrips = true), destinations = FakeDestinations)
+        }
         tag("onboarding_finish").performClick()
-        compose.waitForIdle()
-
         tag("screen_plan_now").assertIsDisplayed()
         tag(ShellTestTags.NavNow).assertIsSelected()
     }
 
     @Test
-    fun `onboarded users with trips start on Now`() {
-        launch(hasProfile = true, hasTrips = true)
-
-        tag("screen_plan_now").assertIsDisplayed()
-        tag(ShellTestTags.NavNow).assertIsDisplayed().assertIsSelected()
-    }
-
-    @Test
-    fun `onboarded users without trips start on Trips`() {
-        launch(hasProfile = true, hasTrips = false)
-
+    fun `SHELL-07 onboarded users without trips start on Trips`() {
+        compose.setContent {
+            ClockblockAppRoot(uiState = ready(hasProfile = true, hasTrips = false), destinations = FakeDestinations)
+        }
         tag("screen_trips").assertIsDisplayed()
         tag(ShellTestTags.NavTrips).assertIsSelected()
     }
 
     @Test
-    fun `losing the profile returns to onboarding`() {
-        launch(hasProfile = true, hasTrips = true)
-        tag("screen_plan_now").assertIsDisplayed()
+    fun `SHELL-18 deep link during first-run onboarding waits until completion`() {
+        val deepLinks = MutableSharedFlow<DeepLinkTarget>(extraBufferCapacity = 1)
+        compose.setContent {
+            ClockblockAppRoot(
+                uiState = ready(hasProfile = false, hasTrips = false),
+                deepLinks = deepLinks,
+                destinations = FakeDestinations,
+            )
+        }
 
-        uiState = ShellUiState.Ready(hasProfile = false, hasTrips = false, settings = TestSettings)
+        deepLinks.tryEmit(DeepLinkParser.parse("clockblock://plan/abc")!!) shouldBe true
         compose.waitForIdle()
-
         tag("screen_onboarding").assertIsDisplayed()
-        tag(ShellTestTags.NavNow).assertIsNotDisplayed()
+
+        tag("onboarding_finish").performClick()
+        tag("screen_plan_abc").assertIsDisplayed()
     }
 
     @Test
-    fun `tapping suite items switches destinations and keeps each back stack`() {
-        launch(hasProfile = true, hasTrips = true)
+    fun `onboarded navigation editor deepLinks and profileLoss cover SHELL-06 and SHELL-08 through SHELL-17`() {
+        val deepLinks = MutableSharedFlow<DeepLinkTarget>(extraBufferCapacity = 1)
+        var uiState by mutableStateOf(ready(hasProfile = true, hasTrips = true))
+        compose.setContent {
+            ClockblockAppRoot(
+                uiState = uiState,
+                deepLinks = deepLinks,
+                destinations = FakeDestinations,
+            )
+        }
 
+        // SHELL-06: onboarded with trips starts on Now.
+        tag("screen_plan_now").assertIsDisplayed()
+        tag(ShellTestTags.NavNow).assertIsDisplayed().assertIsSelected()
+
+        // SHELL-11: empty-state actions switch between Now and Trips.
+        tag("plan_open_trips").performClick()
+        tag("screen_trips").assertIsDisplayed()
+        tag(ShellTestTags.NavTrips).assertIsSelected()
+        tag("trips_open_now").performClick()
+        tag("screen_plan_now").assertIsDisplayed()
+        tag(ShellTestTags.NavNow).assertIsSelected()
+
+        // SHELL-09: suite items preserve each back stack and re-tap pops to root.
         tag(ShellTestTags.NavSettings).performClick()
         tag("settings_about").performClick()
-        compose.waitForIdle()
         tag("screen_about").assertIsDisplayed()
-
         tag(ShellTestTags.NavTrips).performClick()
-        compose.waitForIdle()
         tag("screen_trips").assertIsDisplayed()
-
         tag(ShellTestTags.NavSettings).performClick()
-        compose.waitForIdle()
         tag("screen_about").assertIsDisplayed()
-
-        // Re-selecting the active destination pops it to its root.
         tag(ShellTestTags.NavSettings).performClick()
-        compose.waitForIdle()
         tag("screen_settings").assertIsDisplayed()
-    }
 
-    @Test
-    fun `opening a trip plan from Trips hides the suite and has an up arrow that returns to the list`() {
-        launch(hasProfile = true, hasTrips = false)
+        // SHELL-13: back exits through home (Now).
+        tag("settings_about").performClick()
+        tag("screen_about").assertIsDisplayed()
+        pressBack()
+        tag("screen_settings").assertIsDisplayed()
+        pressBack()
+        tag("screen_plan_now").assertIsDisplayed()
+        tag(ShellTestTags.NavNow).assertIsSelected()
 
+        // SHELL-10: opening a trip plan hides suite and up returns to Trips.
+        tag(ShellTestTags.NavTrips).performClick()
         tag("trips_open_a").performClick()
-        compose.waitForIdle()
         tag("screen_trips").assertDoesNotExist()
         tag("screen_plan_a").assertIsDisplayed()
         tag(ShellTestTags.NavTrips).assertIsNotDisplayed()
-
         tag("plan_up").performClick()
-        compose.waitForIdle()
         tag("screen_trips").assertIsDisplayed()
         tag(ShellTestTags.NavTrips).assertIsDisplayed().assertIsSelected()
-    }
 
-    @Test
-    fun `Now and Trips empty-state actions switch between the two tabs`() {
-        launch(hasProfile = true, hasTrips = true)
-
-        tag("plan_open_trips").performClick()
-        compose.waitForIdle()
-        tag("screen_trips").assertIsDisplayed()
-        tag(ShellTestTags.NavTrips).assertIsSelected()
-
-        tag("trips_open_now").performClick()
-        compose.waitForIdle()
-        tag("screen_plan_now").assertIsDisplayed()
-        tag(ShellTestTags.NavNow).assertIsSelected()
-    }
-
-    @Test
-    fun `trip editor hides the suite and a new trip opens its plan`() {
-        launch(hasProfile = true, hasTrips = false)
-
+        // SHELL-12: trip editor hides suite, saving a new trip opens its plan, up returns to Trips.
         tag("trips_new").performClick()
-        compose.waitForIdle()
         tag("screen_editor").assertIsDisplayed()
         tag(ShellTestTags.NavTrips).assertIsNotDisplayed()
-
         tag("editor_save").performClick()
-        compose.waitForIdle()
         tag("screen_plan_${FakeDestinations.NewTripId}").assertIsDisplayed()
         tag(ShellTestTags.NavTrips).assertIsNotDisplayed()
-
         tag("plan_up").performClick()
-        compose.waitForIdle()
         tag("screen_trips").assertIsDisplayed()
         tag(ShellTestTags.NavTrips).assertIsDisplayed()
-    }
 
-    @Test
-    fun `back exits through home`() {
-        launch(hasProfile = true, hasTrips = true)
-
-        tag(ShellTestTags.NavSettings).performClick()
-        tag("settings_about").performClick()
-        compose.waitForIdle()
-        tag("screen_about").assertIsDisplayed()
-
-        pressBack()
-        tag("screen_settings").assertIsDisplayed()
-
-        pressBack()
-        tag("screen_plan_now").assertIsDisplayed()
-        tag(ShellTestTags.NavNow).assertIsSelected()
-    }
-
-    @Test
-    fun `replaying onboarding from settings returns to settings`() {
-        launch(hasProfile = true, hasTrips = true)
-
+        // SHELL-14: replaying onboarding from Settings returns to Settings.
         tag(ShellTestTags.NavSettings).performClick()
         tag("settings_replay").performClick()
-        compose.waitForIdle()
         tag("screen_onboarding").assertIsDisplayed()
         tag(ShellTestTags.NavSettings).assertIsNotDisplayed()
-
         tag("onboarding_finish").performClick()
-        compose.waitForIdle()
         tag("screen_settings").assertIsDisplayed()
-    }
 
-    @Test
-    fun `plan deep link opens the plan inside Trips`() {
-        launch(hasProfile = true, hasTrips = true)
-
-        deepLink("clockblock://plan/abc")
-
+        // SHELL-15: plan deep link opens inside Trips; Back returns to Trips then Now.
+        deepLinks.tryEmit(DeepLinkParser.parse("clockblock://plan/abc")!!) shouldBe true
+        compose.waitForIdle()
         tag("screen_plan_abc").assertIsDisplayed()
         tag(ShellTestTags.NavTrips).assertIsNotDisplayed()
-
-        // The synthetic back stack goes to the trips list, then home.
         pressBack()
         tag("screen_trips").assertIsDisplayed()
         tag(ShellTestTags.NavTrips).assertIsSelected()
         pressBack()
         tag("screen_plan_now").assertIsDisplayed()
-    }
 
-    @Test
-    fun `new trip deep link opens the editor over Trips`() {
-        launch(hasProfile = true, hasTrips = true)
-
-        deepLink("clockblock://trips/new")
-
+        // SHELL-16: new trip deep link opens editor over Trips; Back returns to Trips.
+        deepLinks.tryEmit(DeepLinkParser.parse("clockblock://trips/new")!!) shouldBe true
+        compose.waitForIdle()
         tag("screen_editor").assertIsDisplayed()
         pressBack()
         tag("screen_trips").assertIsDisplayed()
-    }
 
-    @Test
-    fun `current plan deep link shows Now`() {
-        launch(hasProfile = true, hasTrips = true)
+        // SHELL-17: current plan deep link shows Now from Settings.
         tag(ShellTestTags.NavSettings).performClick()
+        tag("screen_settings").assertIsDisplayed()
+        deepLinks.tryEmit(DeepLinkParser.parse("clockblock://plan/current")!!) shouldBe true
         compose.waitForIdle()
-
-        deepLink("clockblock://plan/current")
-
         tag("screen_plan_now").assertIsDisplayed()
         tag(ShellTestTags.NavNow).assertIsSelected()
-    }
 
-    @Test
-    fun `deep links during first-run onboarding wait until it completes`() {
-        launch(hasProfile = false, hasTrips = false)
-
-        deepLink("clockblock://plan/abc")
+        // SHELL-08: losing the profile returns to onboarding and hides the suite.
+        compose.runOnUiThread { uiState = ready(hasProfile = false, hasTrips = false) }
         tag("screen_onboarding").assertIsDisplayed()
-
-        tag("onboarding_finish").performClick()
-        compose.waitForIdle()
-        tag("screen_plan_abc").assertIsDisplayed()
+        tag(ShellTestTags.NavNow).assertIsNotDisplayed()
     }
 }
-
-/** Deterministic theme for shell tests: no dynamic colour, reduced motion. */
-internal val TestSettings = AppSettings(dynamicColor = false, reduceMotion = true)

@@ -221,4 +221,33 @@ class AppNavigatorTest {
         navigator.selected shouldBe TopLevelDestination.Trips
         navigator.currentBackStack shouldContainExactly listOf(TripsRoute, TripEditorRoute())
     }
+
+    @Test
+    fun `plan deep link backs out through Trips to home, and current plan deep link returns to Now`() {
+        val navigator = AppNavigator(TopLevelDestination.Now)
+        navigator.open(DeepLinkParser.parse("clockblock://plan/abc")!!)
+        navigator.selected shouldBe TopLevelDestination.Trips
+        navigator.currentBackStack shouldContainExactly listOf(TripsRoute, PlanRoute("abc"))
+
+        navigator.goBack().shouldBeTrue()
+        navigator.currentRoute shouldBe TripsRoute
+        navigator.goBack().shouldBeTrue()
+        navigator.selected shouldBe TopLevelDestination.Now
+
+        navigator.select(TopLevelDestination.Settings)
+        navigator.open(DeepLinkParser.parse("clockblock://plan/current")!!)
+        navigator.selected shouldBe TopLevelDestination.Now
+        navigator.currentRoute shouldBe NowRoute
+    }
+
+    @Test
+    fun `plan deep link during onboarding lands on that plan once finished`() {
+        val navigator = AppNavigator(TopLevelDestination.Onboarding)
+        navigator.open(DeepLinkParser.parse("clockblock://plan/abc")!!)
+        navigator.selected shouldBe TopLevelDestination.Onboarding
+
+        navigator.finishOnboarding(hasTrips = false)
+        navigator.selected shouldBe TopLevelDestination.Trips
+        navigator.currentBackStack shouldContainExactly listOf(TripsRoute, PlanRoute("abc"))
+    }
 }
