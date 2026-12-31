@@ -540,19 +540,16 @@ private fun ReadyPlan(state: PlanUiState.Ready, actions: PlanActions, screen: Pl
     val railGestures = Modifier.konamiCode(enabled = state.easterEggs, onCode = onKonami)
 
     BoxWithConstraints(modifier.fillMaxSize()) {
-        val shortWindow = maxHeight < ShortWindowMaxHeight
-        // Short windows always split when there is room: one pane there leaves the plan a sliver under
-        // the dial.
-        val expanded = maxWidth >= TwoPaneMinWidth || (shortWindow && maxWidth >= ShortTwoPaneMinWidth)
         // Compact phones: the dial gives up size before the Now card's Done drops below the fold (issue #11). Sized
         // from the window, never from the collapsing header, so scrolling never resizes it.
         // The day strip goes above the dial when that still leaves the dial its smallest size; otherwise it
         // follows the Now card so Done stays above the fold.
         val withStrip = railDays.size > 1
-        val stripFirst = withStrip && maxHeight - HeroReserve - StripReserve >= MinDialSize
-        val dialSize = (maxHeight - HeroReserve - if (stripFirst) StripReserve else 0.dp).coerceIn(MinDialSize, MaxDialSize)
-        val heroWidth = (if (expanded) maxWidth * 0.46f else maxWidth).coerceAtMost(640.dp)
-        val dialSide = minOf(dialSize, (heroWidth - 48.dp).coerceAtLeast(0.dp))
+        val metrics = planWindowMetrics(maxWidth, maxHeight, withStrip)
+        val shortWindow = metrics.shortWindow
+        val expanded = metrics.expanded
+        val stripFirst = metrics.stripFirst
+        val dialSize = metrics.dialSize
         val strip = if (withStrip) {
             DayStripModel(railDays, dayOffsets, dayDates, todayIndex, first = stripFirst)
         } else {
@@ -574,11 +571,7 @@ private fun ReadyPlan(state: PlanUiState.Ready, actions: PlanActions, screen: Pl
         if (state.trip == null && screen.worldExpanded) SideEffect { screen.worldExpanded = false }
         val worldShown = screen.worldExpanded && state.trip != null
         val worldCover = remember { GlobeOverlayCover() }
-        val route = state.trip?.let { trip ->
-            val origin = trip.origin.code
-            val destination = trip.destination.code
-            if (origin.isNotBlank() && destination.isNotBlank()) HeaderRoute(origin, destination) else null
-        }
+        val route = headerRouteFor(state.trip)
         Scaffold(
             modifier = Modifier
                 .fillMaxSize()
@@ -607,7 +600,7 @@ private fun ReadyPlan(state: PlanUiState.Ready, actions: PlanActions, screen: Pl
                     route = route,
                     next = headerNext,
                     // Compact phones or narrow windows draw the dial without its offset pill: the header says it there instead.
-                    showBodyShift = dialSide < FullDialMinSize,
+                    showBodyShift = metrics.showBodyShift,
                     ambient = state.easterEggs,
                     ambientDue = state.ambientSky,
                     reserveAmbient = actions.reserveAmbientSky,
@@ -1187,6 +1180,43 @@ private val ShortTwoPaneMinWidth = 600.dp
 
 /** The dial's smallest side that draws its Full level (with the offset pill); smaller is Simple. The dial's own rule. */
 private val FullDialMinSize = DetailLevel.FullMinDp.dp
+
+/** Airport codes for the header route line, omitting either when blank (plain cities show no dot-matrix codes). */
+internal fun headerRouteFor(trip: Trip?): HeaderRoute? = trip?.let {
+    val origin = it.origin.code
+    val destination = it.destination.code
+    if (origin.isNotBlank() && destination.isNotBlank()) HeaderRoute(origin, destination) else null
+}
+
+/** Pure responsive layout decisions for a plan window of size `maxWidth` × `maxHeight`. */
+internal data class PlanWindowMetrics(
+    val shortWindow: Boolean,
+    val expanded: Boolean,
+    val stripFirst: Boolean,
+    val dialSize: Dp,
+    val heroWidth: Dp,
+    val dialSide: Dp,
+    val showBodyShift: Boolean,
+)
+
+internal fun planWindowMetrics(maxWidth: Dp, maxHeight: Dp, withStrip: Boolean): PlanWindowMetrics {
+    val shortWindow = maxHeight < ShortWindowMaxHeight
+    // Short windows always split when there is room: one pane there leaves the plan a sliver under the dial.
+    val expanded = maxWidth >= TwoPaneMinWidth || (shortWindow && maxWidth >= ShortTwoPaneMinWidth)
+    val stripFirst = withStrip && maxHeight - HeroReserve - StripReserve >= MinDialSize
+    val dialSize = (maxHeight - HeroReserve - if (stripFirst) StripReserve else 0.dp).coerceIn(MinDialSize, MaxDialSize)
+    val heroWidth = (if (expanded) maxWidth * 0.46f else maxWidth).coerceAtMost(640.dp)
+    val dialSide = minOf(dialSize, (heroWidth - 48.dp).coerceAtLeast(0.dp))
+    return PlanWindowMetrics(
+        shortWindow = shortWindow,
+        expanded = expanded,
+        stripFirst = stripFirst,
+        dialSize = dialSize,
+        heroWidth = heroWidth,
+        dialSide = dialSide,
+        showBodyShift = dialSide < FullDialMinSize,
+    )
+}
 
 /**
  * The header's next action at [now] ([nextAction]): a countdown with its time when it starts within a day ("Next:

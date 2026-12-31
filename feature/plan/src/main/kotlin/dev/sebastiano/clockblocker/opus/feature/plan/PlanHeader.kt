@@ -535,16 +535,31 @@ internal data class HeaderFrame(val bodyTime: LocalTime, val localTime: LocalTim
 private data class SkyFrame(val key: Int?, val frame: HeaderFrame)
 
 /** One frozen sky under a fade: the body time it paints under [daylight], at [alpha]. */
-private data class SkyLayer(val bodyTime: LocalTime, val alpha: Float, val daylight: HeaderDaylight)
+internal data class SkyLayer(val bodyTime: LocalTime, val alpha: Float, val daylight: HeaderDaylight)
 
 /**
  * At most this many frozen skies under a fade. Skies hidden under an opaque one are dropped first, so this only bites
  * on a burst of picks a frame or two apart; then the bottom one is dropped and the next made opaque.
  */
-private const val MaxSkyLayers = 6
+internal const val MaxSkyLayers = 6
 
 /** A frozen sky at least this opaque hides everything under it. */
-private const val OpaqueAlpha = 0.999f
+internal const val OpaqueAlpha = 0.999f
+
+/**
+ * Pure: captures what a sky fade currently shows ([layers] under [live] at [progress]) as frozen layers for the next
+ * fade to start over. Layers hidden under an (all but) opaque layer are dropped first, the stack is capped at
+ * [MaxSkyLayers], and the bottom layer is always kept opaque.
+ */
+internal fun freezeSkyLayers(layers: List<SkyLayer>, live: HeaderFrame, progress: Float): List<SkyLayer> {
+    if (layers.isEmpty() || progress >= 1f) {
+        return listOf(SkyLayer(live.bodyTime, 1f, live.daylight))
+    }
+    val stack = layers + SkyLayer(live.bodyTime, progress, live.daylight)
+    // Anything under an (all but) opaque layer can't be seen: only that much of the stack is kept.
+    val base = stack.indexOfLast { it.alpha >= OpaqueAlpha }.coerceAtLeast(0)
+    return stack.drop(base).takeLast(MaxSkyLayers).mapIndexed { i, layer -> if (i == 0) layer.copy(alpha = 1f) else layer }
+}
 
 /**
  * The moment (body time, or the whole frame) the header's foreground follows (ink of the title, icons and status bar,
@@ -576,14 +591,7 @@ private class SkyFade(val layers: List<SkyLayer>, private val from: HeaderFrame?
      * an interrupted fade keeps its blend instead of jumping to its target. Reads without observing (a one-off).
      */
     fun freeze(live: HeaderFrame): List<SkyLayer> = Snapshot.withoutReadObservation {
-        if (!fading) {
-            listOf(SkyLayer(live.bodyTime, 1f, live.daylight))
-        } else {
-            val stack = layers + SkyLayer(live.bodyTime, progress.value, live.daylight)
-            // Anything under an (all but) opaque layer can't be seen: only that much of the stack is kept.
-            val base = stack.indexOfLast { it.alpha >= OpaqueAlpha }.coerceAtLeast(0)
-            stack.drop(base).takeLast(MaxSkyLayers).mapIndexed { i, layer -> if (i == 0) layer.copy(alpha = 1f) else layer }
-        }
+        freezeSkyLayers(layers, live, progress.value)
     }
 
     fun frozenForeground(live: HeaderFrame): HeaderFrame = Snapshot.withoutReadObservation { foreground(live) }

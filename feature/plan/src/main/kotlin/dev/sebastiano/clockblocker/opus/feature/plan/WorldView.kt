@@ -483,7 +483,7 @@ private fun routeTitle(trip: Trip): String {
     }
 }
 
-private fun tripCities(trip: Trip): List<String> = buildList {
+internal fun tripCities(trip: Trip): List<String> = buildList {
     trip.legs.forEach { leg ->
         if (lastOrNull() != leg.origin) add(leg.origin)
         add(leg.destination)

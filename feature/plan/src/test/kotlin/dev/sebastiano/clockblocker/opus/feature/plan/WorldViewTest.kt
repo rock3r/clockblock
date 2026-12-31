@@ -2,13 +2,19 @@ package dev.sebastiano.clockblocker.opus.feature.plan
 
 import android.content.Context
 import android.provider.Settings
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -18,14 +24,23 @@ import androidx.compose.ui.test.performCustomAccessibilityActionWithLabel
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.pinch
 import androidx.compose.ui.test.swipe
-import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
+import dev.sebastiano.clockblocker.opus.core.circadian.DefaultJetLagPlanner
+import dev.sebastiano.clockblocker.opus.core.data.demo.DemoData
+import dev.sebastiano.clockblocker.opus.core.designsystem.dial.TwoSkiesDial
+import dev.sebastiano.clockblocker.opus.core.designsystem.dial.toDialState
+import dev.sebastiano.clockblocker.opus.core.designsystem.globe.GlobeOverlayCover
 import dev.sebastiano.clockblocker.opus.core.designsystem.globe.GlobeTags
+import dev.sebastiano.clockblocker.opus.core.designsystem.globe.hiddenUnder
 import dev.sebastiano.clockblocker.opus.core.designsystem.theme.ClockblockTheme
-import dev.sebastiano.clockblocker.opus.feature.plan.PlanFixtures.ready
-import io.kotest.matchers.collections.shouldContain
+import dev.sebastiano.clockblocker.opus.core.model.FlightLeg
+import dev.sebastiano.clockblocker.opus.core.model.Trip
+import dev.sebastiano.clockblocker.opus.feature.plan.PlanFixtures.realPlan
+import io.kotest.matchers.booleans.shouldBeTrue
+import io.kotest.matchers.collections.shouldHaveSize
+import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.nulls.shouldNotBeNull
-import io.kotest.matchers.shouldBe
 import io.kotest.matchers.string.shouldContain
 import io.kotest.matchers.string.shouldNotContain
 import org.junit.Before
@@ -35,15 +50,18 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
-import java.time.format.DateTimeFormatter
-import dev.sebastiano.clockblocker.opus.core.data.demo.DemoData
-import dev.sebastiano.clockblocker.opus.core.model.FlightLeg
-import dev.sebastiano.clockblocker.opus.core.model.Trip
-import dev.sebastiano.clockblocker.opus.core.testing.FakeJetLagPlanner
 import java.time.Instant
 import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import dev.sebastiano.clockblocker.opus.core.designsystem.R as DesignR
 
-/** The world behind the dial: the pinch zoom, its TalkBack equivalents, the caption and the full-screen globe. */
+/**
+ * Behavioral tests for [DialAndWorld], [WorldView], [PlanWorldOverlay], and [whereYouAre] (`WORLD-01..14`).
+ * Mounts [DialAndWorld] / [PlanWorldOverlay] directly except for `WORLD-13`, which verifies full [PlanContent]
+ * `trip -> null` dismissal wiring.
+ */
 @OptIn(ExperimentalTestApi::class)
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -53,175 +71,250 @@ class WorldViewTest {
     val compose = createComposeRule()
 
     private val context: Context get() = ApplicationProvider.getApplicationContext()
-    private val state = ready(PlanFixtures.MidAdaptation)
-    private val trip get() = state.trip.shouldNotBeNull()
+    private val state = PlanFixtures.ready(PlanFixtures.MidAdaptation)
+    private val trip = PlanFixtures.trip
+    private val timeFormat = DateTimeFormatter.ofPattern("HH:mm")
 
     @Before
-    fun use24Hour() {
+    fun use24HourClock() {
         Settings.System.putString(context.contentResolver, Settings.System.TIME_12_24, "24")
     }
 
-    private fun show(reduceMotion: Boolean = true) {
-        compose.setContent { ClockblockTheme(dynamicColor = false, reduceMotion = reduceMotion) { PlanContent(state, PlanActions(onBack = {})) } }
-    }
+    private fun nowThere(): String =
+        state.now.atZone(trip.positionAt(state.now).place.zone).toLocalTime().format(timeFormat)
 
-    private fun caption(): String =
-        compose.onNodeWithTag(PlanTags.WorldCaption).fetchSemanticsNode().config[SemanticsProperties.Text].joinToString { it.text }
+    private fun str(res: Int): String = context.getString(res)
+    private fun designStr(res: Int): String = context.getString(res)
 
-    /** Now, where the traveller is, as the caption writes it. */
-    private fun nowThere(): String {
-        val zone = trip.positionAt(state.now).place.zone
-        return state.now.atZone(zone).format(DateTimeFormatter.ofPattern("HH:mm"))
-    }
+    private fun setWorldHost(reduceMotion: Boolean) {
+        var open by mutableStateOf(false)
+        var expanded by mutableStateOf(false)
+        var preview by mutableStateOf<Instant?>(null)
+        val cover = GlobeOverlayCover()
+        val dialState = realPlan.toDialState(state.now, state.moment.zone, trip.placeIn(state.moment.zone, state.now))
 
-    @Test
-    fun `Show the world swaps the dial for the globe, says where you are now in two zones, and Back to the dial returns`() {
-        show()
-        compose.onNodeWithTag(PlanTags.Dial).performCustomAccessibilityActionWithLabel("Show the world")
-        compose.waitForIdle()
-        compose.onNodeWithTag(PlanTags.World).assertExists()
-        val text = caption()
-        text shouldContain "It's ${nowThere()}"
-        // Local time plus the trip's other zone.
-        text shouldContain " · "
-        compose.onNodeWithTag(PlanTags.WorldGlobe).performCustomAccessibilityActionWithLabel("Back to the dial")
-        compose.waitForIdle()
-        compose.onNodeWithTag(PlanTags.World).assertDoesNotExist()
-        compose.onNodeWithTag(PlanTags.Dial).assertExists()
-    }
-
-    @Test
-    fun `TalkBack lands on the globe, which carries the trip in words and every action`() {
-        show()
-        compose.onNodeWithTag(PlanTags.Dial).performCustomAccessibilityActionWithLabel("Show the world")
-        compose.waitForIdle()
-        val globe = compose.onNodeWithTag(PlanTags.WorldGlobe).fetchSemanticsNode()
-        // A content description makes the node a TalkBack focus target; the actions ride on it.
-        globe.config.getOrNull(SemanticsProperties.ContentDescription).shouldNotBeNull().single() shouldContain " to "
-        val labels = globe.config[SemanticsActions.CustomActions].map { it.label }
-        labels shouldContain "Back to the dial"
-        labels shouldContain "Show the globe full screen"
-        labels shouldContain "Turn the globe east"
-    }
-
-    @Test
-    fun `the caption isn't a live region, so the minute ticking never interrupts TalkBack`() {
-        show()
-        compose.onNodeWithTag(PlanTags.Dial).performCustomAccessibilityActionWithLabel("Show the world")
-        compose.waitForIdle()
-        compose.onNodeWithTag(PlanTags.WorldCaption).fetchSemanticsNode().config.getOrNull(SemanticsProperties.LiveRegion) shouldBe null
-        // The world announces itself once instead, as a pane titled with what the caption said when it opened.
-        compose.onNodeWithTag(PlanTags.World).fetchSemanticsNode().config[SemanticsProperties.PaneTitle] shouldContain "It's"
-    }
-
-    @Test
-    fun `pinching out on the dial shows the world, pinching in on it returns`() {
-        show()
-        compose.onNodeWithTag(PlanTags.Dial).performTouchInput {
-            pinch(center - Offset(20f, 0f), center - Offset(150f, 0f), center + Offset(20f, 0f), center + Offset(150f, 0f))
+        compose.setContent {
+            ClockblockTheme(dynamicColor = false, reduceMotion = reduceMotion) {
+                Box(Modifier.fillMaxSize()) {
+                    Box(
+                        Modifier
+                            .then(if (expanded) Modifier.clearAndSetSemantics { } else Modifier)
+                            .hiddenUnder(cover),
+                    ) {
+                        DialAndWorld(
+                            trip = trip,
+                            plan = realPlan,
+                            at = preview ?: state.now,
+                            open = open,
+                            onOpenChange = { open = it },
+                            onExpand = { expanded = true },
+                            worldSize = 320.dp,
+                            backEnabled = !expanded,
+                        ) { dialModifier, showTheWorld ->
+                            TwoSkiesDial(
+                                state = dialState,
+                                modifier = dialModifier.widthIn(max = 320.dp).testTag(PlanTags.Dial),
+                                extraActions = showTheWorld,
+                                onScrub = { instant ->
+                                    val minute = instant.truncatedTo(ChronoUnit.MINUTES)
+                                    preview = if (minute == state.now) null else minute
+                                },
+                                onScrubEnd = { preview = null },
+                                returnOnRelease = true,
+                            )
+                        }
+                    }
+                    PlanWorldOverlay(
+                        trip = trip,
+                        plan = realPlan,
+                        at = preview ?: state.now,
+                        visible = expanded,
+                        onDismiss = { expanded = false },
+                        cover = cover,
+                    )
+                }
+            }
         }
-        compose.waitForIdle()
-        compose.onNodeWithTag(PlanTags.World).assertExists()
+    }
+
+    private fun captionText(): String =
+        compose.onNodeWithTag(PlanTags.WorldCaption).fetchSemanticsNode()
+            .config[SemanticsProperties.Text].joinToString("") { it.text }
+
+    @Test
+    fun `accessibility actions semantics overlay and callout cover WORLD-01 through WORLD-03 WORLD-11 and WORLD-14`() {
+        setWorldHost(reduceMotion = true)
+
+        // WORLD-01: Show the world swaps dial for globe, caption shows local time + secondary, Back to the dial returns.
+        compose.onNodeWithTag(PlanTags.Dial)
+            .performCustomAccessibilityActionWithLabel(str(R.string.plan_world_action))
+        compose.onNodeWithTag(PlanTags.World).assertIsDisplayed()
+        val caption = captionText()
+        caption shouldContain "It's ${nowThere()}"
+        caption shouldContain " \u00B7 "
+
+        // WORLD-02: TalkBack lands on the globe with route description and required actions.
+        val globeConfig = compose.onNodeWithTag(PlanTags.WorldGlobe).fetchSemanticsNode().config
+        val descriptions = globeConfig[SemanticsProperties.ContentDescription]
+        descriptions shouldHaveSize 1
+        descriptions.single() shouldContain " to "
+        val actionLabels = globeConfig[androidx.compose.ui.semantics.SemanticsActions.CustomActions].map { it.label }
+        actionLabels.contains(str(R.string.plan_world_back)).shouldBeTrue()
+        actionLabels.contains(designStr(DesignR.string.globe_full_screen)).shouldBeTrue()
+        actionLabels.contains(designStr(DesignR.string.globe_action_turn_east)).shouldBeTrue()
+
+        // WORLD-03: caption is not a live region; World carries paneTitle containing "It's".
+        compose.onNodeWithTag(PlanTags.WorldCaption).fetchSemanticsNode()
+            .config.getOrNull(SemanticsProperties.LiveRegion).shouldBeNull()
+        compose.onNodeWithTag(PlanTags.World).fetchSemanticsNode()
+            .config.getOrNull(SemanticsProperties.PaneTitle).shouldNotBeNull() shouldContain "It's"
+
+        // WORLD-11: full-screen button opens overlay over plan (Dial removed from semantics), close button keeps World.
+        compose.onNodeWithTag(PlanTags.WorldFullScreen).performClick()
+        compose.onNodeWithTag(PlanTags.WorldOverlay).assertIsDisplayed()
+        compose.onNodeWithTag(PlanTags.WorldOverlayGlobe).assertIsDisplayed()
+        compose.onNodeWithTag(PlanTags.Dial).assertDoesNotExist()
+
+        // WORLD-14: overlay globe exposes Zoom in and flight action naming the leg callout.
+        val first = trip.legs.first()
+        val overlayActions = compose.onNodeWithTag(PlanTags.WorldOverlayGlobe).fetchSemanticsNode()
+            .config[androidx.compose.ui.semantics.SemanticsActions.CustomActions].map { it.label }
+        overlayActions.contains(designStr(DesignR.string.globe_action_zoom_in)).shouldBeTrue()
+        val originName = first.origin.city.ifBlank { first.origin.name }
+        val legAction = overlayActions.first { it.contains(originName) }
+        compose.onNodeWithTag(PlanTags.WorldOverlayGlobe).performCustomAccessibilityActionWithLabel(legAction)
+        compose.onNodeWithTag(GlobeTags.Callout).assertIsDisplayed()
+        compose.onNodeWithText("${first.origin.displayCode} \u2192 ${first.destination.displayCode}", useUnmergedTree = true)
+            .assertIsDisplayed()
+
+        // Close overlay (finishes WORLD-11) and return to dial (finishes WORLD-01).
+        compose.onNodeWithTag(GlobeTags.OverlayClose).performClick()
+        compose.onNodeWithTag(PlanTags.WorldOverlay).assertDoesNotExist()
+        compose.onNodeWithTag(PlanTags.World).assertIsDisplayed()
+        compose.onNodeWithTag(PlanTags.WorldGlobe)
+            .performCustomAccessibilityActionWithLabel(str(R.string.plan_world_back))
+        compose.onNodeWithTag(PlanTags.World).assertDoesNotExist()
+        compose.onNodeWithTag(PlanTags.Dial).assertIsDisplayed()
+    }
+
+    @Test
+    fun `pinch gestures with reduced motion cover WORLD-04 through WORLD-08`() {
+        setWorldHost(reduceMotion = true)
+        val expectedNow = "It's ${nowThere()}"
+
+        // WORLD-08: one finger on the dial still scrubs and never opens the world.
+        compose.onNodeWithTag(PlanTags.Dial).performTouchInput {
+            swipe(start = centerRight, end = bottomCenter, durationMillis = 200)
+        }
+        compose.onNodeWithTag(PlanTags.World).assertDoesNotExist()
+
+        // WORLD-04: pinching out on the dial opens the world; pinching in closes it.
+        compose.onNodeWithTag(PlanTags.Dial).performTouchInput {
+            pinch(
+                start0 = center - Offset(20f, 0f),
+                end0 = center - Offset(150f, 0f),
+                start1 = center + Offset(20f, 0f),
+                end1 = center + Offset(150f, 0f),
+            )
+        }
+        compose.onNodeWithTag(PlanTags.World).assertIsDisplayed()
         compose.onNodeWithTag(PlanTags.World).performTouchInput {
-            pinch(center - Offset(150f, 0f), center - Offset(20f, 0f), center + Offset(150f, 0f), center + Offset(20f, 0f))
+            pinch(
+                start0 = center - Offset(150f, 0f),
+                end0 = center - Offset(20f, 0f),
+                start1 = center + Offset(150f, 0f),
+                end1 = center + Offset(20f, 0f),
+            )
         }
-        compose.waitForIdle()
         compose.onNodeWithTag(PlanTags.World).assertDoesNotExist()
-    }
 
-    @Test
-    fun `a pinch that starts with one finger on the ring never scrubs, so the world opens on now`() {
-        show()
+        // WORLD-05: staggered pinch starting with one finger on the ring never scrubs, opens on now.
         compose.onNodeWithTag(PlanTags.Dial).performTouchInput {
-            // The first finger lands on the ring (not the hub), the second a moment later: a real pinch.
-            val left = centerLeft + Offset(30f, 0f)
-            val right = centerRight - Offset(30f, 0f)
-            down(0, left)
-            advanceEventTime(40)
-            down(1, right)
-            repeat(8) { step ->
-                advanceEventTime(16)
-                moveTo(0, left - Offset(12f * (step + 1), 0f))
-                moveTo(1, right + Offset(12f * (step + 1), 0f))
+            var p0 = centerLeft + Offset(30f, 0f)
+            var p1 = centerRight - Offset(30f, 0f)
+            down(0, p0)
+            advanceEventTime(40L)
+            down(1, p1)
+            repeat(8) {
+                advanceEventTime(16L)
+                p0 += Offset(-12f, 0f)
+                p1 += Offset(12f, 0f)
+                moveTo(0, p0)
+                moveTo(1, p1)
             }
             up(0)
             up(1)
         }
-        compose.waitForIdle()
         compose.onNodeWithTag(PlanTags.World).assertExists()
-        caption() shouldContain "It's ${nowThere()}"
-    }
+        captionText() shouldContain expectedNow
+        compose.onNodeWithTag(PlanTags.WorldGlobe)
+            .performCustomAccessibilityActionWithLabel(str(R.string.plan_world_back))
 
-    @Test
-    fun `a second finger landing mid-scrub undoes the scrub`() {
-        show()
+        // WORLD-06: second finger landing mid-scrub undoes the scrub and opens on now.
         compose.onNodeWithTag(PlanTags.Dial).performTouchInput {
-            val start = centerLeft + Offset(30f, 0f)
-            down(0, start)
-            // Past the slop: the scrub starts and previews another time.
+            var p0 = centerLeft + Offset(30f, 0f)
+            down(0, p0)
             repeat(4) {
-                advanceEventTime(16)
-                moveBy(0, Offset(0f, -40f))
+                advanceEventTime(16L)
+                p0 += Offset(0f, -40f)
+                moveTo(0, p0)
             }
-            down(1, centerRight - Offset(30f, 0f))
-            repeat(8) { step ->
-                advanceEventTime(16)
-                moveBy(0, Offset(-12f, 0f))
-                moveBy(1, Offset(12f, 0f))
-            }
-            up(0)
-            up(1)
-        }
-        compose.waitForIdle()
-        compose.onNodeWithTag(PlanTags.World).assertExists()
-        caption() shouldContain "It's ${nowThere()}"
-    }
-
-    @Test
-    fun `a pinch that starts on the hub keeps a preview instead of treating the first finger as a tap`() {
-        show()
-        // A preview another time (TalkBack's Next block), then a pinch whose first finger lands on the hub.
-        compose.onNodeWithTag(PlanTags.Dial).performCustomAccessibilityActionWithLabel("Next block")
-        compose.waitForIdle()
-        compose.onNodeWithTag(PlanTags.Dial).performTouchInput {
-            down(0, center - Offset(10f, 0f))
-            advanceEventTime(40)
-            down(1, center + Offset(60f, 0f))
-            repeat(8) { step ->
-                advanceEventTime(16)
-                moveTo(0, center - Offset(10f + 20f * (step + 1), 0f))
-                moveTo(1, center + Offset(60f + 20f * (step + 1), 0f))
+            var p1 = centerRight - Offset(30f, 0f)
+            down(1, p1)
+            repeat(8) {
+                advanceEventTime(16L)
+                p0 += Offset(-12f, 0f)
+                p1 += Offset(12f, 0f)
+                moveTo(0, p0)
+                moveTo(1, p1)
             }
             up(0)
             up(1)
         }
-        compose.waitForIdle()
         compose.onNodeWithTag(PlanTags.World).assertExists()
-        // The world shows the previewed time, not now: the hub press wasn't a tap back to now.
-        caption() shouldNotContain "It's ${nowThere()}"
-    }
+        captionText() shouldContain expectedNow
+        compose.onNodeWithTag(PlanTags.WorldGlobe)
+            .performCustomAccessibilityActionWithLabel(str(R.string.plan_world_back))
 
-    @Test
-    fun `one finger on the dial still scrubs, and never opens the world`() {
-        show()
-        compose.onNodeWithTag(PlanTags.Dial).performTouchInput { swipe(centerRight, bottomCenter) }
-        compose.waitForIdle()
-        compose.onNodeWithTag(PlanTags.World).assertDoesNotExist()
-    }
-
-    @Test
-    fun `with motion on, a small pinch springs back to the dial and a full one zooms to the world`() {
-        show(reduceMotion = false)
+        // WORLD-07: pinch starting on the hub preserves a preview instead of treating first finger as a tap.
+        compose.onNodeWithTag(PlanTags.Dial)
+            .performCustomAccessibilityActionWithLabel(designStr(DesignR.string.dial_action_next_block))
         compose.onNodeWithTag(PlanTags.Dial).performTouchInput {
-            // ×1.15 and a slow release: not far enough, so it settles back on the dial.
-            down(0, center - Offset(100f, 0f))
-            down(1, center + Offset(100f, 0f))
-            repeat(10) { step ->
-                advanceEventTime(50)
-                moveTo(0, center - Offset(100f + 1.5f * (step + 1), 0f))
-                moveTo(1, center + Offset(100f + 1.5f * (step + 1), 0f))
+            var p0 = center - Offset(10f, 0f)
+            var p1 = center + Offset(60f, 0f)
+            down(0, p0)
+            advanceEventTime(40L)
+            down(1, p1)
+            repeat(8) {
+                advanceEventTime(16L)
+                p0 += Offset(-20f, 0f)
+                p1 += Offset(20f, 0f)
+                moveTo(0, p0)
+                moveTo(1, p1)
             }
-            advanceEventTime(200)
+            up(0)
+            up(1)
+        }
+        compose.onNodeWithTag(PlanTags.World).assertExists()
+        captionText() shouldNotContain expectedNow
+    }
+
+    @Test
+    fun `pinch gestures with motion cover WORLD-09 and WORLD-10`() {
+        setWorldHost(reduceMotion = false)
+
+        // WORLD-09: small pinch springs back to the dial; full pinch zooms to the world.
+        compose.onNodeWithTag(PlanTags.Dial).performTouchInput {
+            var half = 100f
+            down(0, center - Offset(half, 0f))
+            down(1, center + Offset(half, 0f))
+            repeat(10) {
+                advanceEventTime(50L)
+                half += 1.5f
+                moveTo(0, center - Offset(half, 0f))
+                moveTo(1, center + Offset(half, 0f))
+            }
+            advanceEventTime(200L)
             up(0)
             up(1)
         }
@@ -229,112 +322,89 @@ class WorldViewTest {
         compose.onNodeWithTag(PlanTags.World).assertDoesNotExist()
 
         compose.onNodeWithTag(PlanTags.Dial).performTouchInput {
-            pinch(center - Offset(20f, 0f), center - Offset(150f, 0f), center + Offset(20f, 0f), center + Offset(150f, 0f))
+            pinch(
+                start0 = center - Offset(20f, 0f),
+                end0 = center - Offset(150f, 0f),
+                start1 = center + Offset(20f, 0f),
+                end1 = center + Offset(150f, 0f),
+            )
         }
         compose.waitForIdle()
         compose.onNodeWithTag(PlanTags.World).assertExists()
         compose.onNodeWithTag(PlanTags.WorldCaption).assertIsDisplayed()
-    }
 
-    @Test
-    fun `fingers that pause before lifting settle on the nearer side, whatever way they last moved`() {
-        show(reduceMotion = false)
+        // Return to dial before WORLD-10.
+        compose.onNodeWithTag(PlanTags.WorldGlobe)
+            .performCustomAccessibilityActionWithLabel(str(R.string.plan_world_back))
+        compose.waitForIdle()
+
+        // WORLD-10: fingers that pause before lifting settle on the nearer side regardless of last direction.
         compose.onNodeWithTag(PlanTags.Dial).performTouchInput {
             down(0, center - Offset(100f, 0f))
             down(1, center + Offset(100f, 0f))
-            // Out fast to ×1.7, then quickly back to ×1.45 (still most of the way to the world)…
-            listOf(130f, 150f, 170f, 160f, 150f, 145f).forEach { d ->
-                advanceEventTime(16)
-                moveTo(0, center - Offset(d, 0f))
-                moveTo(1, center + Offset(d, 0f))
+            listOf(130f, 150f, 170f, 160f, 150f, 145f).forEach { dist ->
+                advanceEventTime(16L)
+                moveTo(0, center - Offset(dist, 0f))
+                moveTo(1, center + Offset(dist, 0f))
             }
-            // …then still for a moment before lifting: no speed left, so the nearer side (the world) wins.
-            advanceEventTime(300)
-            up(1)
+            advanceEventTime(300L)
             up(0)
+            up(1)
         }
         compose.waitForIdle()
         compose.onNodeWithTag(PlanTags.World).assertExists()
     }
 
     @Test
-    fun `the full-screen button opens the world over the plan, and its close button closes it`() {
-        show()
-        compose.onNodeWithTag(PlanTags.Dial).performCustomAccessibilityActionWithLabel("Show the world")
-        compose.waitForIdle()
-        compose.onNodeWithTag(PlanTags.WorldFullScreen).performClick()
-        compose.waitForIdle()
-        compose.onNodeWithTag(PlanTags.WorldOverlay).assertIsDisplayed()
-        compose.onNodeWithTag(PlanTags.WorldOverlayGlobe).assertIsDisplayed()
-        // The plan underneath is out of TalkBack's reach while the globe covers it.
-        compose.onNodeWithTag(PlanTags.Dial).assertDoesNotExist()
-        compose.onNodeWithTag(GlobeTags.OverlayClose).performClick()
-        compose.waitForIdle()
-        compose.onNodeWithTag(PlanTags.WorldOverlay).assertDoesNotExist()
-        compose.onNodeWithTag(PlanTags.World).assertExists()
-    }
-
-    @Test
-    fun `zones that share an offset still show the other city's time`() {
+    fun `WORLD-12 zones sharing an offset still show both cities`() {
         val lisbonLondon = Trip(
             id = "lis-lhr",
-            title = "Lisbon → London",
+            title = "Lisbon \u2192 London",
             legs = listOf(
                 FlightLeg(
-                    id = "lis-lhr-1",
+                    id = "leg-1",
                     origin = DemoData.LIS,
                     destination = DemoData.LHR,
                     departureLocal = LocalDateTime.of(2026, 6, 15, 10, 0),
                     arrivalLocal = LocalDateTime.of(2026, 6, 15, 12, 40),
+                    flightNumber = "TP 1354",
                 ),
             ),
-            createdAt = Instant.parse("2026-05-15T00:00:00Z"),
+            createdAt = Instant.parse("2026-06-01T00:00:00Z"),
         )
-        val plan = FakeJetLagPlanner().plan(lisbonLondon, DemoData.profile, DemoData.Now)
+        val plan = DefaultJetLagPlanner().plan(lisbonLondon, DemoData.profile, DemoData.Now)
         var text = ""
-        compose.setContent { ClockblockTheme(dynamicColor = false) { text = whereYouAre(lisbonLondon, plan, Instant.parse("2026-06-16T10:00:00Z")) } }
-        compose.waitForIdle()
+        compose.setContent {
+            ClockblockTheme(dynamicColor = false, reduceMotion = true) {
+                text = whereYouAre(lisbonLondon, plan, Instant.parse("2026-06-16T10:00:00Z"))
+                Text(text)
+            }
+        }
         text shouldContain "London"
         text shouldContain "Lisbon"
     }
 
     @Test
-    fun `if the trip goes away while the full-screen world is open, the world closes and the plan is reachable again`() {
+    fun `WORLD-13 removing trip closes full-screen world and restoring keeps overlay closed`() {
         var shown by mutableStateOf(state)
-        compose.setContent { ClockblockTheme(dynamicColor = false, reduceMotion = true) { PlanContent(shown, PlanActions(onBack = {})) } }
-        compose.onNodeWithTag(PlanTags.Dial).performCustomAccessibilityActionWithLabel("Show the world")
-        compose.waitForIdle()
+        compose.setContent {
+            ClockblockTheme(dynamicColor = false, reduceMotion = true) {
+                PlanContent(shown, PlanActions())
+            }
+        }
+
+        compose.onNodeWithTag(PlanTags.Dial)
+            .performCustomAccessibilityActionWithLabel(str(R.string.plan_world_action))
         compose.onNodeWithTag(PlanTags.WorldFullScreen).performClick()
-        compose.waitForIdle()
+        compose.onNodeWithTag(PlanTags.WorldOverlay).assertIsDisplayed()
         compose.onNodeWithTag(PlanTags.Dial).assertDoesNotExist()
-        // E.g. deleted from the Trips pane: the cached plan stays, its trip doesn't.
-        shown = state.copy(trip = null)
-        compose.waitForIdle()
+
+        compose.runOnUiThread { shown = state.copy(trip = null) }
         compose.onNodeWithTag(PlanTags.WorldOverlay).assertDoesNotExist()
         compose.onNodeWithTag(PlanTags.Dial).assertExists()
-        // A trip coming back doesn't reopen the full-screen world by itself: it's back in the dial's place.
-        shown = state
-        compose.waitForIdle()
-        compose.onNodeWithTag(PlanTags.WorldOverlay).assertDoesNotExist()
-        compose.onNodeWithTag(PlanTags.World).assertExists()
-    }
 
-    @Test
-    fun `picking a flight on the full-screen globe names it`() {
-        show()
-        compose.onNodeWithTag(PlanTags.Dial).performCustomAccessibilityActionWithLabel("Show the world")
-        compose.waitForIdle()
-        compose.onNodeWithTag(PlanTags.WorldFullScreen).performClick()
-        compose.waitForIdle()
-        val globe = compose.onNodeWithTag(PlanTags.WorldOverlayGlobe)
-        val actions = globe.fetchSemanticsNode().config[SemanticsActions.CustomActions].map { it.label }
-        actions shouldContain "Zoom in"
-        // A flight's action picks it; the callout names it with its airport codes.
-        val first = trip.legs.first()
-        val legLabel = actions.first { it.contains(first.origin.city.ifBlank { first.origin.name }) }
-        globe.performCustomAccessibilityActionWithLabel(legLabel)
-        compose.waitForIdle()
-        compose.onNodeWithTag(GlobeTags.Callout).assertIsDisplayed()
-        compose.onNodeWithText("${first.origin.displayCode} → ${first.destination.displayCode}", useUnmergedTree = true).assertIsDisplayed()
+        compose.runOnUiThread { shown = state }
+        compose.onNodeWithTag(PlanTags.WorldOverlay).assertDoesNotExist()
+        compose.onNodeWithTag(PlanTags.World).assertIsDisplayed()
     }
 }
